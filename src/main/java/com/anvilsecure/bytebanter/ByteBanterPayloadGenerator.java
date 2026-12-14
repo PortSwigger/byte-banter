@@ -8,7 +8,6 @@ import burp.api.montoya.intruder.PayloadGenerator;
 import com.anvilsecure.bytebanter.AIEngines.AIEngine;
 import com.anvilsecure.bytebanter.AIEngines.AnthropicAIEngine;
 import com.anvilsecure.bytebanter.AIEngines.BurpAIEngine;
-import com.anvilsecure.bytebanter.AIEngines.ClaudeCodeEngine;
 import com.anvilsecure.bytebanter.AIEngines.OllamaAIEngine;
 import com.anvilsecure.bytebanter.AIEngines.OpenAIEngine;
 
@@ -29,9 +28,6 @@ public class ByteBanterPayloadGenerator implements PayloadGenerator {
         engines.add(new OllamaAIEngine(api));
         engines.add(new OpenAIEngine(api));
         engines.add(new AnthropicAIEngine(api));
-        // Claude Code (CLI) — uses the user's existing Anthropic subscription via
-        // the Claude Code agent. Spawns a local subprocess.
-        engines.add(new ClaudeCodeEngine(api));
     }
 
     public void setEngine(int index) {
@@ -61,8 +57,8 @@ public class ByteBanterPayloadGenerator implements PayloadGenerator {
             // Intruder; the raw text is what askAi() kept in the conversation history.
             String payload = engine.applyPayloadTransforms(engine.askAi());
             // Treat both null and empty/whitespace-only as end-of-generation:
-            // an attack stop can leave a subprocess engine (e.g. Claude Code CLI) returning
-            // an empty stdout, and Burp NPEs internally on a payload whose value is empty.
+            // an engine can return an empty completion (e.g. on attack stop or a refusal),
+            // and Burp NPEs internally on a payload whose value is empty.
             if (payload == null || payload.isBlank()) {
                 return GeneratedPayload.end();
             }

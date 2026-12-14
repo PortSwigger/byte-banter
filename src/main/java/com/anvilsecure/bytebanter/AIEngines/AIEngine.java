@@ -11,6 +11,7 @@ import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
 import com.anvilsecure.bytebanter.AIEngineUIs.AIEngineUI;
 import com.anvilsecure.bytebanter.AsciiSmuggler;
+import com.anvilsecure.bytebanter.DeadlineCharSequence;
 import com.anvilsecure.bytebanter.ResponseScriptRunner;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -48,6 +49,12 @@ public abstract class AIEngine implements HttpHandler {
     // Guarded by convLock (only touched from applyStatefulExtraction).
     private String cachedRegexSource;
     private Pattern cachedRegexPattern;
+
+    // Bounds on the user-configured "Context Regex": only the first MAX_REGEX_INPUT_CHARS of the
+    // body are matched, and the match is abandoned after REGEX_TIME_BUDGET_MS, so a pattern that
+    // backtracks catastrophically cannot stall Burp's HTTP handler thread.
+    static final int MAX_REGEX_INPUT_CHARS = 256 * 1024;
+    static final long REGEX_TIME_BUDGET_MS = 2000;
 
     private static final String VERIFY_LOG_BANNER =
             "============================================================";
@@ -256,7 +263,21 @@ public abstract class AIEngine implements HttpHandler {
     JSONObject sendPostRequest(String urlString, String payload, String headers) {
         HttpRequest request = HttpRequest.httpRequestFromUrl(urlString);
         request = request.withMethod("POST");
-        // Headers field is free-form; one header per line. Empty lines are ignored.
+        request = withHeaders(request, headers);
+        request = request.withAddedHeader("Content-Type", "application/json");
+        request = request.withBody(payload);
+        HttpRequest finalRequest = request;
+        // BApp Store requirement: enforce upstream TLS verification on third-party LLM calls.
+        RequestOptions options = RequestOptions.requestOptions().withUpstreamTLSVerification();
+        HttpRequestResponse response = api.http().sendRequest(finalRequest, options);
+        return new JSONObject(response.response().bodyToString());
+    }
+
+    /**
+     * Adds the user's free-form Headers field to {@code request}: one header per line,
+     * empty lines ignored. Shared by every engine and by the Ollama model loader.
+     */
+    public static HttpRequest withHeaders(HttpRequest request, String headers) {
         if (headers != null && !headers.isEmpty()) {
             for (String line : headers.split("\\r?\\n")) {
                 String trimmed = line.trim();
@@ -265,13 +286,7 @@ public abstract class AIEngine implements HttpHandler {
                 }
             }
         }
-        request = request.withAddedHeader("Content-Type", "application/json");
-        request = request.withBody(payload);
-        HttpRequest finalRequest = request;
-        // BApp Store requirement: enforce upstream TLS verification on third-party LLM calls.
-        RequestOptions options = RequestOptions.requestOptions().withUpstreamTLSVerification();
-        HttpRequestResponse response = api.http().sendRequest(finalRequest, options);
-        return new JSONObject(response.response().bodyToString());
+        return request;
     }
 
     @Override
@@ -295,28 +310,49 @@ public abstract class AIEngine implements HttpHandler {
      * to the conversation as the next {@code user} turn. Shared by all engines
      * (base OpenAI-compatible handler and {@link BurpAIEngine}) so the two
      * response handlers stay in sync.
+     *
+     * <p>Only Intruder responses are considered: traffic from Proxy, Repeater,
+     * Scanner and other tools never enters the conversation, so it is never sent
+     * to the configured AI backend.</p>
      */
     protected void applyStatefulExtraction(HttpResponseReceived r, JSONObject params) {
         if (!isStateful) {
+            return;
+        }
+        if (!r.toolSource().isFromTool(ToolType.INTRUDER)) {
             return;
         }
         String extracted;
         if ("script".equals(params.optString("extract_mode", "regex"))) {
             extracted = ResponseScriptRunner.run(params.optString("extract_script", ""), r, api);
         } else {
-            Matcher matcher = regexFor(params.getString("regex")).matcher(r.bodyToString());
-            if (matcher.find()) {
-                extracted = params.getBoolean("b64")
-                        ? new String(Base64.getDecoder().decode(matcher.group(1)))
-                        : matcher.group(1);
-            } else {
-                extracted = null;
-            }
+            extracted = extractWithRegex(regexFor(params.getString("regex")), r.bodyToString(),
+                    params.getBoolean("b64"));
         }
         if (extracted != null) {
             synchronized (convLock) {
                 messages.put(new JSONObject().put("role", "user").put("content", extracted));
             }
+        }
+    }
+
+    /**
+     * Matches {@code pattern} against at most {@link #MAX_REGEX_INPUT_CHARS} of {@code body},
+     * giving up after {@link #REGEX_TIME_BUDGET_MS}. Returns capture group 1 (optionally
+     * Base64-decoded), or null on no match or timeout.
+     */
+    private String extractWithRegex(Pattern pattern, String body, boolean b64) {
+        String input = body.length() > MAX_REGEX_INPUT_CHARS ? body.substring(0, MAX_REGEX_INPUT_CHARS) : body;
+        try {
+            Matcher matcher = pattern.matcher(DeadlineCharSequence.of(input, REGEX_TIME_BUDGET_MS));
+            if (!matcher.find()) {
+                return null;
+            }
+            return b64 ? new String(Base64.getDecoder().decode(matcher.group(1))) : matcher.group(1);
+        } catch (DeadlineCharSequence.DeadlineExceededException e) {
+            api.logging().logToError("[ByteBanter] Context regex took longer than " + REGEX_TIME_BUDGET_MS
+                    + " ms and was abandoned for this response. Simplify the pattern.");
+            return null;
         }
     }
 

@@ -2,7 +2,6 @@ package com.anvilsecure.bytebanter.AIEngineUIs;
 
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.http.RequestOptions;
-import burp.api.montoya.http.message.HttpHeader;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
 import com.anvilsecure.bytebanter.AIEngines.AIEngine;
@@ -13,23 +12,43 @@ import javax.swing.*;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import java.awt.*;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 public class OllamaAIEngineUI extends AIEngineUI {
+    /** Quiet period after the last edit of the URL/headers fields before the model list is fetched. */
+    private static final long MODEL_LOAD_DEBOUNCE_MS = 400;
+
     private JComboBox<String> modelCombo;
+    // Model restored from saved settings. It is not in the combo until the list is fetched
+    // from Ollama, so it is re-selected when the list arrives. Touched on the EDT only.
+    private String preferredModel;
+
+    // One worker thread for all model-list fetches. Each edit cancels the pending fetch and
+    // schedules a new one, so a burst of keystrokes results in a single request. Shut down
+    // from dispose() on extension unload.
+    private ScheduledExecutorService modelLoader;
+    private ScheduledFuture<?> pendingLoad;
+    private boolean disposed = false;
+
     private final DocumentListener documentListener = new DocumentListener() {
         @Override
         public void insertUpdate(DocumentEvent e) {
-            new Thread(() -> loadModels(e)).start();
+            scheduleModelLoad();
         }
 
         @Override
         public void removeUpdate(DocumentEvent e) {
-            new Thread(() -> loadModels(e)).start();
+            scheduleModelLoad();
         }
 
         @Override
         public void changedUpdate(DocumentEvent e) {
-            new Thread(() -> loadModels(e)).start();
+            scheduleModelLoad();
         }
     };
 
@@ -83,40 +102,86 @@ public class OllamaAIEngineUI extends AIEngineUI {
     @Override
     public void loadParams(JSONObject params) {
         super.loadParams(params);
-        modelCombo.setSelectedItem(params.getString("model"));
+        preferredModel = params.optString("model", null);
+        modelCombo.setSelectedItem(preferredModel);
     }
 
-    private void loadModels(DocumentEvent e) {
-        MontoyaApi api = this.model.getApi();
-        // Runs on a raw background thread fired from a DocumentListener, so any exception
-        // (unreachable endpoint, non-JSON body, missing "models") would otherwise escape to
-        // the JVM's default uncaught-exception handler with no user feedback. Surface it in
-        // Burp's Errors tab instead.
-        try {
-            String url = urlField.getText() + "api/tags";
-            String headers = headersField.getText();
+    @Override
+    public synchronized void dispose() {
+        disposed = true;
+        if (pendingLoad != null) {
+            pendingLoad.cancel(true);
+            pendingLoad = null;
+        }
+        if (modelLoader != null) {
+            modelLoader.shutdownNow();
+            modelLoader = null;
+        }
+    }
 
-            HttpRequest request = HttpRequest.httpRequestFromUrl(url);
-            request = request.withMethod("GET");
-            if (!headers.isEmpty()) {
-                HttpHeader httpHeader = HttpHeader.httpHeader(headers);
-                request = request.withAddedHeader(httpHeader);
-            }
-            HttpRequest finalRequest = request;
+    /**
+     * Debounces model-list refreshes. Called from the DocumentListener, i.e. on the EDT, so the
+     * URL and headers are read here and handed to the worker rather than read off the EDT.
+     */
+    private synchronized void scheduleModelLoad() {
+        if (disposed) {
+            return;
+        }
+        final String url = urlField.getText();
+        final String headers = headersField.getText();
+        if (modelLoader == null) {
+            modelLoader = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "ByteBanter-Ollama-models");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        if (pendingLoad != null) {
+            pendingLoad.cancel(false);
+        }
+        pendingLoad = modelLoader.schedule(() -> loadModels(url, headers),
+                MODEL_LOAD_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+    }
+
+    /** Runs on the model-loader thread. Swing is only touched via invokeLater. */
+    private void loadModels(String baseUrl, String headers) {
+        MontoyaApi api = this.model.getApi();
+        // Any exception (unreachable endpoint, non-JSON body, missing "models") is surfaced
+        // in Burp's Errors tab instead of escaping to the executor.
+        try {
+            HttpRequest request = HttpRequest.httpRequestFromUrl(baseUrl + "api/tags").withMethod("GET");
+            request = AIEngine.withHeaders(request, headers);
             // BApp Store requirement: enforce upstream TLS verification on third-party LLM calls.
             RequestOptions options = RequestOptions.requestOptions().withUpstreamTLSVerification();
-            HttpRequestResponse response = api.http().sendRequest(finalRequest, options);
-
-            if (response.response().statusCode() == 200) {
-                JSONObject body = new JSONObject(response.response().body().toString());
-                JSONArray models = body.getJSONArray("models");
-                modelCombo.removeAllItems();
-                for (int i = 0; i < models.length(); i++) {
-                    modelCombo.addItem(models.getJSONObject(i).getString("name"));
-                }
+            HttpRequestResponse response = api.http().sendRequest(request, options);
+            if (Thread.currentThread().isInterrupted() || !response.hasResponse()
+                    || response.response().statusCode() != 200) {
+                return;
             }
+            JSONArray models = new JSONObject(response.response().bodyToString()).getJSONArray("models");
+            List<String> names = new ArrayList<>();
+            for (int i = 0; i < models.length(); i++) {
+                names.add(models.getJSONObject(i).getString("name"));
+            }
+            SwingUtilities.invokeLater(() -> updateModelCombo(names));
         } catch (Exception ex) {
             api.logging().logToError("[ByteBanter] Failed to load Ollama models: " + ex.getMessage());
+        }
+    }
+
+    /** Repopulates the combo on the EDT, keeping the saved or current selection when still offered. */
+    private void updateModelCombo(List<String> names) {
+        Object current = modelCombo.getSelectedItem();
+        modelCombo.removeAllItems();
+        for (String n : names) {
+            modelCombo.addItem(n);
+        }
+        if (preferredModel != null && names.contains(preferredModel)) {
+            modelCombo.setSelectedItem(preferredModel);
+            // Restored once; from now on the user's own choice is kept across refreshes.
+            preferredModel = null;
+        } else if (current != null && names.contains(current.toString())) {
+            modelCombo.setSelectedItem(current);
         }
     }
 }
