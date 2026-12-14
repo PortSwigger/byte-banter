@@ -12,6 +12,8 @@ import javax.swing.*;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import java.awt.*;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
@@ -20,8 +22,12 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 public class OllamaAIEngineUI extends AIEngineUI {
-    /** Quiet period after the last edit of the URL/headers fields before the model list is fetched. */
-    private static final long MODEL_LOAD_DEBOUNCE_MS = 400;
+    /**
+     * Quiet period after the last edit of the URL/headers fields before the model list is
+     * fetched. Long enough that ordinary typing (several hundred ms between keys) does not
+     * trigger a fetch per pause.
+     */
+    private static final long MODEL_LOAD_DEBOUNCE_MS = 750;
 
     private JComboBox<String> modelCombo;
     // Model restored from saved settings. It is not in the combo until the list is fetched
@@ -34,6 +40,9 @@ public class OllamaAIEngineUI extends AIEngineUI {
     private ScheduledExecutorService modelLoader;
     private ScheduledFuture<?> pendingLoad;
     private boolean disposed = false;
+    // URL + normalized headers of the last successful fetch. An edit that leaves both
+    // unchanged (e.g. adding a blank line or trailing space) does not fetch again.
+    private volatile String lastLoadedKey;
 
     private final DocumentListener documentListener = new DocumentListener() {
         @Override
@@ -61,6 +70,9 @@ public class OllamaAIEngineUI extends AIEngineUI {
         JPanel urlPanel = super.getAIConfPanel();
         urlField.setText("http://localhost:11434/");
         modelCombo = new JComboBox<>(new String[] { "Set the URL to Ollama" });
+        // Fresh combo (e.g. after switching engines): it must be filled again even if the
+        // URL and headers match the last fetch.
+        lastLoadedKey = null;
         urlPanel.add(modelCombo);
         urlField.getDocument().addDocumentListener(documentListener);
         headersField.getDocument().addDocumentListener(documentListener);
@@ -127,8 +139,21 @@ public class OllamaAIEngineUI extends AIEngineUI {
         if (disposed) {
             return;
         }
-        final String url = urlField.getText();
-        final String headers = headersField.getText();
+        final String tagsUrl = tagsUrlFor(urlField.getText());
+        final String headers = normalizeHeaders(headersField.getText());
+        if (pendingLoad != null) {
+            pendingLoad.cancel(false);
+            pendingLoad = null;
+        }
+        // Incomplete or invalid URL (e.g. the field is being cleared or retyped): no fetch.
+        // Burp's httpRequestFromUrl would otherwise throw and log a MalformedURLException.
+        if (tagsUrl == null) {
+            return;
+        }
+        final String key = tagsUrl + "\n" + headers;
+        if (key.equals(lastLoadedKey)) {
+            return;
+        }
         if (modelLoader == null) {
             modelLoader = Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "ByteBanter-Ollama-models");
@@ -136,20 +161,64 @@ public class OllamaAIEngineUI extends AIEngineUI {
                 return t;
             });
         }
-        if (pendingLoad != null) {
-            pendingLoad.cancel(false);
-        }
-        pendingLoad = modelLoader.schedule(() -> loadModels(url, headers),
+        pendingLoad = modelLoader.schedule(() -> loadModels(tagsUrl, headers, key),
                 MODEL_LOAD_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
     }
 
+    /**
+     * Returns the Ollama {@code api/tags} URL for the configured base URL, or {@code null}
+     * when the base URL is not yet a complete http(s) URL with a host and a path ending in
+     * {@code /} (blank, missing scheme, "http://" alone, host or port still being typed, ...).
+     * The base URL itself is validated, not the joined URL: "http://" + "api/tags" would
+     * otherwise parse as a request to a host named "api".
+     */
+    static String tagsUrlFor(String baseUrl) {
+        if (baseUrl == null) {
+            return null;
+        }
+        String base = baseUrl.trim();
+        try {
+            URI uri = new URI(base);
+            String scheme = uri.getScheme();
+            String path = uri.getRawPath();
+            if (scheme == null
+                    || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+                    || uri.getHost() == null || uri.getHost().isEmpty()
+                    || uri.getRawQuery() != null || uri.getRawFragment() != null
+                    || path == null || !path.endsWith("/")) {
+                return null;
+            }
+            return base + "api/tags";
+        } catch (URISyntaxException e) {
+            return null;
+        }
+    }
+
+    /** Trims each header line and drops empty ones, so whitespace-only edits compare equal. */
+    static String normalizeHeaders(String headers) {
+        if (headers == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String line : headers.split("\\r?\\n")) {
+            String t = line.trim();
+            if (!t.isEmpty()) {
+                if (sb.length() > 0) {
+                    sb.append('\n');
+                }
+                sb.append(t);
+            }
+        }
+        return sb.toString();
+    }
+
     /** Runs on the model-loader thread. Swing is only touched via invokeLater. */
-    private void loadModels(String baseUrl, String headers) {
+    private void loadModels(String tagsUrl, String headers, String key) {
         MontoyaApi api = this.model.getApi();
         // Any exception (unreachable endpoint, non-JSON body, missing "models") is surfaced
         // in Burp's Errors tab instead of escaping to the executor.
         try {
-            HttpRequest request = HttpRequest.httpRequestFromUrl(baseUrl + "api/tags").withMethod("GET");
+            HttpRequest request = HttpRequest.httpRequestFromUrl(tagsUrl).withMethod("GET");
             request = AIEngine.withHeaders(request, headers);
             // BApp Store requirement: enforce upstream TLS verification on third-party LLM calls.
             RequestOptions options = RequestOptions.requestOptions().withUpstreamTLSVerification();
@@ -163,6 +232,7 @@ public class OllamaAIEngineUI extends AIEngineUI {
             for (int i = 0; i < models.length(); i++) {
                 names.add(models.getJSONObject(i).getString("name"));
             }
+            lastLoadedKey = key;
             SwingUtilities.invokeLater(() -> updateModelCombo(names));
         } catch (Exception ex) {
             api.logging().logToError("[ByteBanter] Failed to load Ollama models: " + ex.getMessage());

@@ -63,7 +63,7 @@ In the **ByteBanter** extension tab, select the engine you want to use from the 
 
 ### Per-engine configuration
 * **Burp AI:** no endpoint configuration needed. Make sure AI features are enabled in Burp settings; ByteBanter will surface a dialog if they are not.
-* **Ollama:** set the base URL (default `http://localhost:11434/`). The model dropdown auto-populates by querying `/api/tags` on the configured URL as soon as it becomes reachable.
+* **Ollama:** set the base URL (default `http://localhost:11434/`, including the trailing `/`). The model dropdown fills itself from `/api/tags` once you stop editing the URL or Headers fields for a moment. The list is only fetched for a complete `http(s)://host[:port]/...` URL ending in `/`, and is not fetched again when the URL and headers have not changed.
 * **OpenAI-compatible (Chat Completions):** set the URL of any `/v1/chat/completions` endpoint (OpenAI itself, Oobabooga, LM Studio, vLLM, etc.) and add an `Authorization: Bearer <token>` header in the headers field if the provider requires it.
 * **Anthropic:** keep the default URL `https://api.anthropic.com/v1/messages`. There is **no dedicated field** for the API key — paste it in the **Headers** field of the engine configuration:
 
