@@ -5,7 +5,7 @@
 * **LLM-Driven Payload Generation:** Utilizes LLMs to create dynamic payloads based on user-defined prompts and contexts.
 * **Seamless Burp Integration:** Registers as a custom payload generator within Burp Intruder, allowing easy selection and use.
 * **Configurable Prompts:** Users can define and customize prompts to guide the LLM in generating desired payloads.
-* **Support for Multiple LLM Providers:** Burp AI is the default provider; the extension also supports Ollama, the Anthropic Messages API, any OpenAI-compatible `chat/completions` endpoint (e.g. OpenAI, Oobabooga, LM Studio, vLLM), and the Claude Code CLI (locally installed) for users who prefer to route prompts through their existing Anthropic subscription.
+* **Support for Multiple LLM Providers:** Burp AI is the default provider; the extension also supports Ollama, the Anthropic Messages API, and any OpenAI-compatible `chat/completions` endpoint (e.g. OpenAI, Oobabooga, LM Studio, vLLM).
 * **ASCII Smuggling:** optionally hide text inside the invisible Unicode *Tags* block (U+E0000–U+E007F) so generated payloads carry instructions that are invisible in most UIs yet decoded by many downstream LLMs (see [ASCII Smuggling](#ascii-smuggling)).
 * **Scriptable Response Matching:** the Stateful Interaction feature has a Script mode where a small Groovy script — instead of a regex — extracts the portion of each response fed back into a stateful conversation, with a syntax-highlighted pop-up editor, a Test runner, AI script generation from an example response, and a "Send to extraction script" right-click action (see [Prompt and response context](#prompt-and-response-context)).
 
@@ -63,7 +63,7 @@ In the **ByteBanter** extension tab, select the engine you want to use from the 
 
 ### Per-engine configuration
 * **Burp AI:** no endpoint configuration needed. Make sure AI features are enabled in Burp settings; ByteBanter will surface a dialog if they are not.
-* **Ollama:** set the base URL (default `http://localhost:11434/`). The model dropdown auto-populates by querying `/api/tags` on the configured URL as soon as it becomes reachable.
+* **Ollama:** set the base URL (default `http://localhost:11434/`, including the trailing `/`). The model dropdown fills itself from `/api/tags` once you stop editing the URL or Headers fields for a moment. The list is only fetched for a complete `http(s)://host[:port]/...` URL ending in `/`, and is not fetched again when the URL and headers have not changed.
 * **OpenAI-compatible (Chat Completions):** set the URL of any `/v1/chat/completions` endpoint (OpenAI itself, Oobabooga, LM Studio, vLLM, etc.) and add an `Authorization: Bearer <token>` header in the headers field if the provider requires it.
 * **Anthropic:** keep the default URL `https://api.anthropic.com/v1/messages`. There is **no dedicated field** for the API key — paste it in the **Headers** field of the engine configuration:
 
@@ -84,28 +84,10 @@ In the **ByteBanter** extension tab, select the engine you want to use from the 
 >
 > The same applies to the OpenAI-compatible engine if the provider needs both an `Authorization` and additional headers. Empty lines are ignored.
 
-* **Claude Code (CLI):** routes prompts through the [Claude Code](https://docs.claude.com/en/docs/claude-code) command-line agent installed on the same machine as Burp. Useful when you want to use your existing Anthropic subscription (Claude Pro / Max) without provisioning a separate API key, or when you have Bedrock/Vertex auth already configured for Claude Code.
-
-  Configuration:
-  * **Claude Code binary** — defaults to `claude`. Override with an absolute path if the CLI is not on the user's `PATH` (e.g. `/Users/you/.local/bin/claude`).
-  * **Model** — leave empty to use whatever model Claude Code is configured for, or pick / type a Claude model ID such as `claude-sonnet-4-6`, `claude-opus-4-7`, etc.
-
-  How it works internally:
-  * ByteBanter spawns `claude -p --output-format text` and pipes the conversation into the process via stdin.
-  * The system role from the conversation is forwarded with `--system-prompt` (which *replaces* Claude Code's default coding-agent system prompt), together with `--exclude-dynamic-system-prompt-sections`, so the engine acts as a pure generator instead of inheriting the agent persona and tone.
-  * Authentication is handled entirely by Claude Code itself (whatever you configured: API key, OAuth via `claude.ai`, AWS Bedrock, Google Vertex).
-
-  > **Note on refusals:** even with the default prompt replaced, driving Claude Code under a **Claude.ai subscription (OAuth)** applies the stricter consumer safety tier and may still refuse to emit raw offensive payloads. For payload generation, the **Anthropic** engine (direct Messages API with an API key) is the appropriate channel.
-
-  Caveats:
-  * Requires the Claude Code CLI to be installed on the host running Burp.
-  * Each LLM call spawns a subprocess (≈ 1–3 seconds of overhead). With Success Verification enabled this adds up quickly, so use a small `requestsLimit`.
-  * **Note:** this engine bypasses the Montoya networking API — the subprocess makes its own HTTP calls, and authentication/transport are handled entirely by the locally installed Claude Code CLI.
-
 ### Prompt and response context
 Write your prompt to instruct the model on the kind of payloads to generate. Use the **Optimize!** button to rewrite your prompt while preserving the attack goal and your concrete details (target names, parameter names, secrets, regex patterns). Toggle **Stateful Interaction** to keep the conversation across payloads and extract the relevant portion of each target response back into the conversation.
 
-The **Stateful Interaction** panel (enabled with its **Enable** checkbox) offers two **Extraction modes**:
+The **Stateful Interaction** panel (enabled with its **Enable** checkbox) offers two **Extraction modes**. Only responses to **Intruder** requests are fed back into the conversation; traffic from Proxy, Repeater, Scanner and other tools is ignored and never sent to the AI engine. In Regex mode, at most the first 256 KiB of each body is matched and a match that runs longer than 2 seconds is abandoned (logged to the Errors tab).
 
 * **Regex** (default): capture group 1 of the regex, matched against the response body, is fed back as the next turn. Optionally Base64-decode it.
 * **Script (Groovy):** write a small Groovy script that returns the string to feed back (or `null` to skip this response). The following variables are in scope:
@@ -132,7 +114,7 @@ The **Stateful Interaction** panel (enabled with its **Enable** checkbox) offers
 
   Click **OK** to copy the script back into the Script field; **Cancel** discards changes.
 
-  **Send to extraction script (right-click).** Anywhere Burp shows a response (Proxy history, Repeater, message editors, etc.), right-click and choose **Extensions → ByteBanter → Send to extraction script**. ByteBanter switches to stateful Script mode and opens the editor with that response pre-loaded as the sample, ready to Test or to generate a script from.
+  **Send to extraction script (right-click).** Anywhere Burp shows a response (Proxy history, Repeater, message editors, etc.), right-click and choose **Extensions → ByteBanter → Send to extraction script**. ByteBanter opens the editor with that response pre-loaded as the sample, ready to Test or to generate a script from. Clicking **OK** switches the panel to stateful Script mode; **Cancel** leaves your settings unchanged.
 
 ### ASCII Smuggling
 The **ASCII Smuggling** panel transforms the generated payload just before it reaches Intruder, hiding text in the invisible Unicode *Tags* block (U+E0000–U+E007F). The raw model output is what stays in the stateful conversation history — only the payload emitted to Intruder is transformed. The feature is **off by default**. Three modes:

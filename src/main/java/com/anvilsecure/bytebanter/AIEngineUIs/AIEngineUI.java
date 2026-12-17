@@ -124,7 +124,7 @@ public abstract class AIEngineUI {
         gbc.weightx = 1.0;
         gbc.gridwidth = 2;
 
-        statefulCheck = new JCheckBox("Enable", false);
+        statefulCheck = new JCheckBox("Enable (feeds Intruder responses back to the AI engine)", false);
         statePanel.add(statefulCheck, gbc);
 
         // Extraction mode selector: Regex (original behaviour) vs Groovy script.
@@ -183,25 +183,24 @@ public abstract class AIEngineUI {
 
     /** Opens the syntax-highlighted pop-up editor and copies the result back on OK. */
     private void openScriptEditor() {
-        showScriptEditor(null);
+        showScriptEditor(null, false);
     }
 
     /**
-     * Entry point for the "Send to extraction script" context-menu action: switches
-     * the panel into stateful Script mode and opens the editor with the given response
-     * pre-loaded as the sample to test/generate against.
+     * Entry point for the "Send to extraction script" context-menu action: opens the
+     * editor with the given response pre-loaded as the sample to test/generate against.
+     * Stateful mode and Script extraction are switched on only if the user confirms the
+     * dialog with OK; Cancel leaves the panel exactly as it was.
      */
     public void openScriptEditorWithResponse(String response) {
-        if (statefulCheck != null) {
-            statefulCheck.setSelected(true);
-        }
-        if (extractModeCombo != null) {
-            extractModeCombo.setSelectedIndex(1); // Script (Groovy)
-        }
-        showScriptEditor(response);
+        showScriptEditor(response, true);
     }
 
-    private void showScriptEditor(String initialResponse) {
+    /** Releases background resources owned by this UI. Called on extension unload. */
+    public void dispose() {
+    }
+
+    private void showScriptEditor(String initialResponse, boolean enableScriptModeOnConfirm) {
         Window owner = SwingUtilities.getWindowAncestor(extractScriptField);
         String goal = (promptField != null) ? promptField.getText() : "";
         // Seed with the passed-in response (e.g. from the context menu), otherwise reuse the
@@ -214,6 +213,14 @@ public abstract class AIEngineUI {
         lastSampleResponse = dialog.getSampleResponse();
         if (dialog.isConfirmed()) {
             extractScriptField.setText(dialog.getScript());
+            if (enableScriptModeOnConfirm) {
+                if (statefulCheck != null) {
+                    statefulCheck.setSelected(true);
+                }
+                if (extractModeCombo != null) {
+                    extractModeCombo.setSelectedIndex(1); // Script (Groovy)
+                }
+            }
         }
     }
 

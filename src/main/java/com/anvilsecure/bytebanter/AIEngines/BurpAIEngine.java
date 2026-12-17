@@ -144,7 +144,6 @@ public class BurpAIEngine extends AIEngine {
         }
     }
 
-    // handleHttpResponseReceived is inherited from AIEngine (identical behaviour, and now
-    // schedules verification asynchronously). No engine-specific override needed.
+    // handleHttpResponseReceived is inherited from AIEngine. No engine-specific override needed.
 
 }

@@ -375,6 +375,10 @@ public class ByteBanterBurpExtension implements BurpExtension, ExtensionUnloadin
         // Release long-lived resources so an extension reload does not leak them:
         // the Groovy classloader hierarchy + compiled-class cache.
         ResponseScriptRunner.shutdown();
+        // Stop any background workers owned by the engine UIs (e.g. the Ollama model loader).
+        for (AIEngine e : payloadGenerator.getEngines()) {
+            e.getUI().dispose();
+        }
     }
 
     private void loadSettings() {
@@ -393,6 +397,14 @@ public class ByteBanterBurpExtension implements BurpExtension, ExtensionUnloadin
             return;
         }
         settings = new JSONObject(jsonSettingsString);
+        // The Claude Code (CLI) engine was removed in 3.2.0: drop its stale stored params.
+        // A stored engineIndex that no longer exists falls back to 0 below.
+        JSONObject storedEngineParams = settings.optJSONObject("engineParams");
+        if (storedEngineParams != null) {
+            storedEngineParams.remove("Claude Code (CLI)");
+        } else {
+            settings.put("engineParams", new JSONObject());
+        }
         try {
             engineCombo.setSelectedIndex(settings.getInt("engineIndex"));
         } catch (IllegalArgumentException exception) {
