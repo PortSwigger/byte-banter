@@ -9,6 +9,7 @@ import burp.api.montoya.http.handler.*;
 import burp.api.montoya.http.message.HttpHeader;
 import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.requests.HttpRequest;
+import burp.api.montoya.scanner.audit.issues.AuditIssue;
 import com.anvilsecure.bytebanter.AIEngineUIs.AIEngineUI;
 import com.anvilsecure.bytebanter.AsciiSmuggler;
 import com.anvilsecure.bytebanter.DeadlineCharSequence;
@@ -399,8 +400,8 @@ public abstract class AIEngine implements HttpHandler {
     /**
      * If success verification is enabled and the response originates from Intruder,
      * ask the LLM to judge whether the attack succeeded. On success, log to Burp's
-     * Event Log and return an Annotations with HighlightColor.RED to be applied to
-     * the Intruder result row.
+     * Event Log, add an audit issue to the site map and return an Annotations with
+     * HighlightColor.RED to be applied to the Intruder result row.
      */
     protected Annotations runVerificationIfApplicable(HttpResponseReceived r, JSONObject params) {
         if (!params.optBoolean("verify_enabled", false)) {
@@ -419,7 +420,42 @@ public abstract class AIEngine implements HttpHandler {
             return null;
         }
         logVerificationSuccess(r, vr.strategy);
+        reportVerificationIssue(r, vr.strategy, params);
         return r.annotations().withHighlightColor(HighlightColor.RED);
+    }
+
+    /**
+     * Adds a verified success to Burp's site map as an audit issue, with the request and
+     * response attached as evidence, so it appears in Burp's standard issue list and reports.
+     * Never throws: a failure here must not cost the Intruder row its highlight.
+     */
+    private void reportVerificationIssue(HttpResponseReceived r, String strategy, JSONObject params) {
+        try {
+            HttpRequest request = r.initiatingRequest();
+            // Mirrors verifyAttack: the verdict used the conversation only when stateful mode
+            // had at least one full exchange; otherwise it used this request/response.
+            int historyDepth = 0;
+            synchronized (convLock) {
+                if (isStateful && messages != null && messages.length() >= 4) {
+                    historyDepth = Math.max(1, params.optInt("verify_history_depth", 1));
+                }
+            }
+            api.siteMap().add(AuditIssue.auditIssue(
+                    VerificationIssue.NAME,
+                    VerificationIssue.detail(name, params.optString("verify_criterion", ""), strategy,
+                            historyDepth),
+                    null,
+                    VerificationIssue.baseUrl(request.url()),
+                    VerificationIssue.SEVERITY,
+                    VerificationIssue.CONFIDENCE,
+                    VerificationIssue.BACKGROUND,
+                    null,
+                    VerificationIssue.SEVERITY,
+                    HttpRequestResponse.httpRequestResponse(request, r)));
+        } catch (Throwable t) {
+            api.logging().logToError("[ByteBanter] Could not report the verified success as an issue: "
+                    + t.getMessage());
+        }
     }
 
     private VerificationResult verifyAttack(HttpResponseReceived response, JSONObject params) {

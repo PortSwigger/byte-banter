@@ -137,6 +137,7 @@ After each Intruder response, the selected LLM can judge whether the attack succ
   * **Stateful** (checkbox checked): the spinner becomes **"Conversation history depth (turns)"**. The verifier receives the last N `(ByteBanter payload, regex-extracted target response)` turns from the running conversation, so it can detect successes that emerge across multiple exchanges (e.g. a password reconstructed letter-by-letter). Default 1 = only the most recent turn.
   * Both values are persisted independently — toggling Stateful Interaction does not lose the value you set in the other mode.
 * When a response matches the criterion, the Intruder result row is highlighted **red** and a banner-formatted entry is written to Burp's Event Log under the header `[ByteBanter] SUCCESSFUL ATTACK DETECTED`, including URL, status code, and a short English summary of the winning strategy.
+* Each match is also added to Burp's site map as an issue named **"ByteBanter: LLM-verified successful attack"** (severity Medium, confidence Tentative), with the request and response attached, the success criterion and the strategy summary. It therefore appears in Burp's issue list and reports. The verdict comes from an LLM, so confirm it and re-rate the issue as needed.
 * Only Intruder responses are evaluated; Repeater, Proxy, and other tools are unaffected.
 * Each verification triggers one extra LLM call per Intruder response — factor that into your usage and any provider rate limits.
 
